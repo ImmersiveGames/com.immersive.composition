@@ -16,8 +16,8 @@ no serialized Unity schema.
 
 For local development against this checkout, add the package by local path in
 Unity Package Manager. For a registry installation, configure OpenUPM with the
-`com.immersive` scope and install `com.immersive.composition@0.1.0` after the
-`v0.1.0` release workflow succeeds. The Framework package's minimum
+`com.immersive` scope and install `com.immersive.composition@0.1.1` after the
+`v0.1.1` release workflow succeeds. The Framework package's minimum
 Composition dependency is `0.1.0`; Unity can resolve a later
 SemVer-compatible Composition release. Update Package Manager resolution to
 refresh the project's lock file.

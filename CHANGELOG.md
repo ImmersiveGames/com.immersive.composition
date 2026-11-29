@@ -2,6 +2,10 @@
 
 All notable changes to this package are documented here.
 
+## [0.1.1] - 2026-11-29 — Package metadata warning fix
+
+- Removes the root `Documentation~.meta` file so Unity does not recreate a missing metadata directory for the package documentation folder it intentionally excludes. No runtime or public API changes; the Stable contract baseline remains 0.1.0.
+
 ## [0.1.0] - 2026-11-28 — Stable Composition kernel
 
 - Promotes Composition-owned public contracts to Stable with a documented PATCH/MINOR/MAJOR compatibility policy. Framework Actor and Object Entry wrappers remain Experimental.
