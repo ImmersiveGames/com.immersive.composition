@@ -8,15 +8,23 @@ namespace Immersive.Composition
     public sealed class CompositionContribution
     {
         private readonly CompositionComposer _composer;
+        private volatile bool _closed;
+        internal readonly SemaphoreSlim CloseGate = new SemaphoreSlim(1, 1);
 
         public CompositionOwnerId OwnerId { get; }
         public int Priority { get; }
+        internal bool IsClosed => _closed;
 
         internal CompositionContribution(CompositionComposer composer, CompositionOwnerId ownerId, int priority)
         {
             _composer = composer ?? throw new ArgumentNullException(nameof(composer));
             OwnerId = ownerId;
             Priority = priority;
+        }
+
+        internal void MarkClosed()
+        {
+            _closed = true;
         }
 
         public Task<CompositionResult> SetPartAsync(

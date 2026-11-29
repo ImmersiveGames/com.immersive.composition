@@ -11,22 +11,30 @@ namespace Immersive.Composition
         private readonly object _sync = new object();
         private readonly Dictionary<CompositionOwnerId, ContributionState> _owners =
             new Dictionary<CompositionOwnerId, ContributionState>();
-        private readonly HashSet<CompositionOwnerId> _closedOwnerIds = new HashSet<CompositionOwnerId>();
         private readonly Dictionary<ContentKey, PartRecord> _parts = new Dictionary<ContentKey, PartRecord>();
         private readonly Dictionary<ContentKey, CompositionOperationId> _latestOperationByKey =
             new Dictionary<ContentKey, CompositionOperationId>();
         private readonly Dictionary<ContentKey, SemaphoreSlim> _keyGates =
             new Dictionary<ContentKey, SemaphoreSlim>();
-        private readonly Dictionary<CompositionOperationId, CancellationTokenSource> _activeOperations =
-            new Dictionary<CompositionOperationId, CancellationTokenSource>();
+        private readonly Dictionary<CompositionOperationId, Operation> _activeOperations =
+            new Dictionary<CompositionOperationId, Operation>();
+        private readonly Dictionary<ContentKey, int> _keyOperationReferences =
+            new Dictionary<ContentKey, int>();
+        private readonly List<PendingRelease> _failedReleases = new List<PendingRelease>();
         private readonly SortedDictionary<long, CompositionDelta> _pendingDeltas =
             new SortedDictionary<long, CompositionDelta>();
         private readonly HashSet<ContentKey> _applyingKeys = new HashSet<ContentKey>();
         private readonly SemaphoreSlim _commitGate = new SemaphoreSlim(1, 1);
         private readonly CompositionContextId _contextId = new CompositionContextId(Guid.NewGuid());
+        private static readonly AsyncLocal<ExecutionScope> ExecutingScope =
+            new AsyncLocal<ExecutionScope>();
 
         private long _revision;
         private bool _closed;
+        private bool _closing;
+        private bool _closeAttemptRunning;
+        private Task<CompositionResult> _closeTask;
+        private CompositionResult _closeResult;
         private bool _publishingDeltas;
         private int _applicationThreadId;
 
@@ -54,19 +62,15 @@ namespace Immersive.Composition
 
             lock (_sync)
             {
-                if (_closed)
+                if (_closed || _closing)
                 {
                     throw new InvalidOperationException("The composition context is closed.");
                 }
 
-                if (_closedOwnerIds.Contains(ownerId))
-                {
-                    throw new InvalidOperationException("A closed owner ID cannot be reused in this composition context.");
-                }
-
                 if (_owners.ContainsKey(ownerId))
                 {
-                    throw new InvalidOperationException("A composition owner ID can be opened only once per context.");
+                    throw new InvalidOperationException(
+                        "A composition owner ID is reserved while an incarnation is open or has cleanup obligations.");
                 }
 
                 var contribution = new CompositionContribution(this, ownerId, priority);
@@ -160,82 +164,451 @@ namespace Immersive.Composition
             CompositionContribution contribution,
             CancellationToken cancellationToken)
         {
-            return ChangeContributionAsync(contribution, null, null, true, null, cancellationToken);
+            return CloseContributionCoreAsync(contribution, cancellationToken);
+        }
+
+        private async Task<CompositionResult> CloseContributionCoreAsync(
+            CompositionContribution contribution,
+            CancellationToken cancellationToken)
+        {
+            if (contribution == null)
+            {
+                throw new ArgumentNullException(nameof(contribution));
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Immediate(CompositionResultStatus.Cancelled, CompositionIssueCode.Cancelled, default,
+                    "This caller stopped waiting to close the contribution.");
+            }
+
+            if (IsExecutingOwnerOnCurrentFlow(contribution.OwnerId))
+            {
+                return Immediate(CompositionResultStatus.Rejected, CompositionIssueCode.ReentrantMutation, default,
+                    "A contribution owner cannot be closed from its active materializer or notification callback.");
+            }
+
+            try
+            {
+                await contribution.CloseGate.WaitAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return Immediate(CompositionResultStatus.Cancelled, CompositionIssueCode.Cancelled, default,
+                    "This caller stopped waiting to close the contribution.");
+            }
+
+            try
+            {
+                if (contribution.IsClosed)
+                {
+                    return Result(CompositionResultStatus.NoChange, default, Revision, false, null, null);
+                }
+
+                CompositionResult result = await ChangeContributionAsync(
+                    contribution, null, null, true, null, cancellationToken);
+
+                if (result.Status == CompositionResultStatus.Cancelled ||
+                    result.Issues.Any(issue => issue.Code == CompositionIssueCode.ComposerClosed ||
+                                               issue.Code == CompositionIssueCode.OwnerClosed || issue.Code == CompositionIssueCode.ReentrantMutation))
+                {
+                    return result;
+                }
+
+                if (!await WaitForOwnerOperationsAsync(contribution.OwnerId, cancellationToken))
+                {
+                    return Immediate(CompositionResultStatus.Cancelled, CompositionIssueCode.Cancelled, default,
+                        "This caller stopped waiting for operations and releases owned by the contribution.");
+                }
+
+                bool hasLateFailedRelease;
+                lock (_sync)
+                {
+                    hasLateFailedRelease = !_closing && !_closed &&
+                        _failedReleases.Any(release =>
+                            release.Context.ContributionOwnerId == contribution.OwnerId);
+                }
+
+                if (hasLateFailedRelease &&
+                    !result.Issues.Any(issue => issue.Code == CompositionIssueCode.ReleaseFailed))
+                {
+                    CompositionResult lateRetry = await ChangeContributionAsync(
+                        contribution, null, null, true, null, cancellationToken);
+                    if (lateRetry.Status == CompositionResultStatus.Cancelled ||
+                        lateRetry.Issues.Any(issue => issue.Code == CompositionIssueCode.ComposerClosed ||
+                                                      issue.Code == CompositionIssueCode.OwnerClosed || issue.Code == CompositionIssueCode.ReentrantMutation))
+                    {
+                        return lateRetry;
+                    }
+
+                    if (lateRetry.Issues.Count > 0)
+                    {
+                        var issues = new List<CompositionIssue>(result.Issues);
+                        issues.AddRange(lateRetry.Issues);
+                        result = Result(CompositionResultStatus.Degraded, lateRetry.OperationId,
+                            lateRetry.Revision, result.EffectsMayHaveApplied || lateRetry.EffectsMayHaveApplied,
+                            result.ChangedKeys.Concat(lateRetry.ChangedKeys), issues);
+                    }
+                }
+
+                lock (_sync)
+                {
+                    if (_owners.TryGetValue(contribution.OwnerId, out ContributionState owner) &&
+                        ReferenceEquals(owner.Handle, contribution) && owner.IsClosed)
+                    {
+                        bool stillContributesMaterialization = _parts.Values.Any(part =>
+                            part.Winner.OwnerId == contribution.OwnerId);
+                        bool releaseStillOwned = _failedReleases.Any(release =>
+                            release.Context.ContributionOwnerId == contribution.OwnerId);
+                        if (!stillContributesMaterialization && !releaseStillOwned)
+                        {
+                            _owners.Remove(contribution.OwnerId);
+                            contribution.MarkClosed();
+                        }
+                    }
+                }
+
+                return result;
+            }
+            finally
+            {
+                contribution.CloseGate.Release();
+            }
+        }
+        private bool IsExecutingOwnerOnCurrentFlow(CompositionOwnerId ownerId)
+        {
+            for (ExecutionScope scope = ExecutingScope.Value; scope != null; scope = scope.Parent)
+            {
+                if (scope.IsActive && ReferenceEquals(scope.Composer, this) &&
+                    scope.Operation != null && scope.Operation.OwnerIds.Contains(ownerId))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool IsReentrantMutationOnCurrentFlow(
+            CompositionOwnerId ownerId,
+            ISet<ContentKey> lockKeys,
+            bool closeOwner)
+        {
+            for (ExecutionScope scope = ExecutingScope.Value; scope != null; scope = scope.Parent)
+            {
+                if (!scope.IsActive || !ReferenceEquals(scope.Composer, this) || scope.Operation == null)
+                {
+                    continue;
+                }
+
+                if (scope.Operation.LockKeys.Overlaps(lockKeys) ||
+                    (closeOwner && scope.Operation.OwnerIds.Contains(ownerId)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool IsExecutingOnCurrentFlow()
+        {
+            for (ExecutionScope scope = ExecutingScope.Value; scope != null; scope = scope.Parent)
+            {
+                if (scope.IsActive && ReferenceEquals(scope.Composer, this))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private ExecutionScope EnterExecutionScope(Operation operation = null)
+        {
+            var scope = new ExecutionScope(this, ExecutingScope.Value, operation);
+            ExecutingScope.Value = scope;
+            return scope;
+        }
+
+        private static void ExitExecutionScope(ExecutionScope scope)
+        {
+            scope.Deactivate();
+            ExecutingScope.Value = scope.Parent;
+        }
+
+        private async Task<bool> WaitForOwnerOperationsAsync(
+            CompositionOwnerId ownerId,
+            CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task[] operations;
+                lock (_sync)
+                {
+                    operations = _activeOperations.Values
+                        .Where(operation => operation.OwnerIds.Contains(ownerId))
+                        .Select(operation => operation.Completion.Task)
+                        .ToArray();
+                }
+
+                if (operations.Length == 0)
+                {
+                    return true;
+                }
+
+                Task drain = Task.WhenAll(operations);
+                if (!cancellationToken.CanBeCanceled)
+                {
+                    await drain;
+                    continue;
+                }
+
+                Task cancellation = Task.Delay(Timeout.Infinite, cancellationToken);
+                if (await Task.WhenAny(drain, cancellation) != drain)
+                {
+                    return false;
+                }
+
+                await drain;
+            }
         }
 
         private async Task<CompositionResult> CloseContextAsync(CancellationToken cancellationToken)
         {
-            Operation operation;
-            List<CancellationTokenSource> cancellations;
-            lock (_sync)
+            if (cancellationToken.IsCancellationRequested)
             {
-                if (_closed)
-                {
-                    return Result(CompositionResultStatus.NoChange, default, _revision, false, null, null);
-                }
-
-                if (_applicationThreadId == Thread.CurrentThread.ManagedThreadId)
-                {
-                    return Immediate(
-                        CompositionResultStatus.Rejected,
-                        CompositionIssueCode.ReentrantMutation,
-                        default,
-                        "A composition context cannot be synchronously closed from a materializer callback.");
-                }
-
-                Dictionary<ContentKey, Winner> oldWinners = ResolveWinners(_owners, out List<CompositionIssue> oldWinnerIssues);
-                var oldDefinitions = DefinitionsFromWinners(oldWinners);
-                Dictionary<ContentKey, PartDefinition> oldParts = DefinitionsFromParts(_parts);
-                MergeDefinitions(oldDefinitions, oldParts);
-
-                _closed = true;
-                foreach (CompositionOwnerId ownerId in _owners.Keys)
-                {
-                    _closedOwnerIds.Add(ownerId);
-                }
-
-                _owners.Clear();
-                var newWinners = new Dictionary<ContentKey, Winner>();
-                var seeds = GetWinnerChanges(oldWinners, newWinners);
-                foreach (ContentKey key in _parts.Keys)
-                {
-                    seeds.Add(key);
-                }
-
-                foreach (ContentKey key in _latestOperationByKey.Keys)
-                {
-                    seeds.Add(key);
-                }
-
-                HashSet<ContentKey> actionKeys = CompositionGraph.ExpandDependents(
-                    seeds,
-                    oldDefinitions,
-                    new Dictionary<ContentKey, PartDefinition>(),
-                    oldParts);
-                HashSet<ContentKey> lockKeys = CompositionGraph.ExpandDependencyClosure(
-                    actionKeys,
-                    oldDefinitions,
-                    oldParts);
-                if (lockKeys.Count == 0)
-                {
-                    return Result(CompositionResultStatus.NoChange, default, _revision, false, null, oldWinnerIssues);
-                }
-
-                cancellations = new List<CancellationTokenSource>();
-                operation = CreateOperation(
-                    default,
-                    actionKeys,
-                    lockKeys,
-                    new Dictionary<ContentKey, Winner>(),
-                    Array.Empty<CompositionIssue>(),
-                    true,
-                    null,
-                    cancellationToken,
-                    cancellations);
+                return Immediate(CompositionResultStatus.Cancelled, CompositionIssueCode.Cancelled, default,
+                    "The context close was cancelled before closing began.");
             }
 
-            operation.CancellationIssues.AddRange(CancelOperations(cancellations));
-            return await ExecuteOperationAsync(operation);
+            if (IsExecutingOnCurrentFlow())
+            {
+                return Immediate(CompositionResultStatus.Rejected, CompositionIssueCode.ReentrantMutation, default,
+                    "A composition context cannot be closed from one of its materializer or notification callbacks.");
+            }
+
+            TaskCompletionSource<CompositionResult> closeAttempt = null;
+            Operation[] operationsToDrain = null;
+            Task<CompositionResult> sharedCloseTask;
+            bool retryOnly = false;
+            lock (_sync)
+            {
+                if (_closed && _failedReleases.Count == 0)
+                {
+                    return _closeResult ?? Result(CompositionResultStatus.NoChange, default, _revision, false, null, null);
+                }
+
+                if (_closeAttemptRunning)
+                {
+                    sharedCloseTask = _closeTask;
+                }
+                else
+                {
+                    retryOnly = _closed;
+                    if (!retryOnly)
+                    {
+                        _closing = true;
+                    }
+
+                    _closeAttemptRunning = true;
+                    closeAttempt = new TaskCompletionSource<CompositionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _closeTask = sharedCloseTask = closeAttempt.Task;
+                    operationsToDrain = retryOnly ? Array.Empty<Operation>() : _activeOperations.Values.ToArray();
+                }
+            }
+
+            if (closeAttempt != null)
+            {
+                List<CompositionIssue> cancellationIssues = retryOnly
+                    ? new List<CompositionIssue>()
+                    : CancelOperations(operationsToDrain.Select(operation => operation.Cancellation));
+                _ = RunCloseAttemptAsync(closeAttempt, operationsToDrain, cancellationIssues, retryOnly);
+            }
+
+            return await WaitForCloseAttemptAsync(sharedCloseTask, cancellationToken);
+        }
+
+        private async Task<CompositionResult> WaitForCloseAttemptAsync(
+            Task<CompositionResult> closeTask,
+            CancellationToken cancellationToken)
+        {
+            if (!cancellationToken.CanBeCanceled)
+            {
+                return await closeTask;
+            }
+
+            var cancellation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(state =>
+                   ((TaskCompletionSource<bool>)state).TrySetResult(true), cancellation))
+            {
+                Task completed = await Task.WhenAny(closeTask, cancellation.Task);
+                if (ReferenceEquals(completed, closeTask) && !cancellationToken.IsCancellationRequested)
+                {
+                    return await closeTask;
+                }
+            }
+
+            return Immediate(CompositionResultStatus.Cancelled, CompositionIssueCode.Cancelled, default,
+                "This caller stopped waiting; the shared context close continues.");
+        }
+
+        private async Task RunCloseAttemptAsync(
+            TaskCompletionSource<CompositionResult> closeAttempt,
+            Operation[] operationsToDrain,
+            List<CompositionIssue> cancellationIssues,
+            bool retryOnly)
+        {
+            try
+            {
+                if (retryOnly)
+                {
+                    List<CompositionIssue> retryIssues = await RetryFailedReleasesAsync(null);
+                    CompositionResult retryResult;
+                    lock (_sync)
+                    {
+                        CompositionResult previous = _closeResult;
+                        var retainedIssues = previous?.Issues
+                            .Where(issue => issue.Code != CompositionIssueCode.ReleaseFailed &&
+                                            issue.Code != CompositionIssueCode.ReleasePending)
+                            .ToList() ?? new List<CompositionIssue>();
+                        retainedIssues.AddRange(retryIssues);
+                        retryResult = Result(
+                            retainedIssues.Count == 0 ? CompositionResultStatus.NoChange : CompositionResultStatus.Degraded,
+                            previous?.OperationId ?? default,
+                            _revision,
+                            previous?.EffectsMayHaveApplied ?? false,
+                            previous?.ChangedKeys,
+                            retainedIssues);
+                        _closeResult = retryResult;
+                        _closeAttemptRunning = false;
+                        if (_failedReleases.Count > 0)
+                        {
+                            _closeTask = null;
+                        }
+                    }
+
+                    closeAttempt.TrySetResult(retryResult);
+                    return;
+                }
+
+                await Task.WhenAll(operationsToDrain.Select(operation => operation.Completion.Task));
+                var issues = new List<CompositionIssue>(cancellationIssues);
+                foreach (Operation operation in operationsToDrain)
+                {
+                    CompositionResult drainedResult = await operation.Completion.Task;
+                    issues.AddRange(drainedResult.Issues.Where(issue =>
+                        issue.Code == CompositionIssueCode.ReleasePending ||
+                        issue.Code == CompositionIssueCode.ReleaseFailed));
+                }
+                issues.AddRange(await RetryFailedReleasesAsync(null));
+                bool deferCloseReleases;
+                lock (_sync)
+                {
+                    deferCloseReleases = _failedReleases.Count > 0;
+                }
+
+                Operation closeOperation;
+                CompositionResult result = null;
+                lock (_sync)
+                {
+                    Dictionary<ContentKey, Winner> oldWinners = ResolveWinners(
+                        _owners, out List<CompositionIssue> oldWinnerIssues);
+                    var oldDefinitions = DefinitionsFromWinners(oldWinners);
+                    Dictionary<ContentKey, PartDefinition> oldParts = DefinitionsFromParts(_parts);
+                    MergeDefinitions(oldDefinitions, oldParts);
+
+                    foreach (ContributionState owner in _owners.Values)
+                    {
+                        owner.Handle.MarkClosed();
+                    }
+                    _owners.Clear();
+                    var newWinners = new Dictionary<ContentKey, Winner>();
+                    var seeds = GetWinnerChanges(oldWinners, newWinners);
+                    foreach (ContentKey key in _parts.Keys)
+                    {
+                        seeds.Add(key);
+                    }
+
+                    foreach (ContentKey key in _latestOperationByKey.Keys)
+                    {
+                        seeds.Add(key);
+                    }
+
+                    HashSet<ContentKey> actionKeys = CompositionGraph.ExpandDependents(
+                        seeds,
+                        oldDefinitions,
+                        new Dictionary<ContentKey, PartDefinition>(),
+                        oldParts);
+                    HashSet<ContentKey> lockKeys = CompositionGraph.ExpandDependencyClosure(
+                        actionKeys,
+                        oldDefinitions,
+                        oldParts);
+                    if (lockKeys.Count == 0)
+                    {
+                        closeOperation = null;
+                        issues.AddRange(oldWinnerIssues);
+                        result = Result(issues.Count == 0
+                                ? CompositionResultStatus.NoChange
+                                : CompositionResultStatus.Degraded,
+                            default, _revision, false, null, issues);
+                    }
+                    else
+                    {
+                        closeOperation = CreateOperation(
+                            default,
+                            actionKeys,
+                            lockKeys,
+                            new Dictionary<ContentKey, Winner>(),
+                            Array.Empty<CompositionIssue>(),
+                            true,
+                            null,
+                            CancellationToken.None,
+                            new List<CancellationTokenSource>());
+                        closeOperation.DeferPendingReleases = deferCloseReleases;
+                    }
+                }
+
+                if (closeOperation != null)
+                {
+                    result = await ExecuteOperationAsync(closeOperation);
+                    if (issues.Count > 0)
+                    {
+                        issues.InsertRange(0, result.Issues);
+                        result = Result(CompositionResultStatus.Degraded, result.OperationId, result.Revision,
+                            result.EffectsMayHaveApplied, result.ChangedKeys, issues);
+                    }
+                }
+
+                bool hasFailedReleases;
+                lock (_sync)
+                {
+                    hasFailedReleases = _failedReleases.Count > 0;
+                    bool detachFailed = closeOperation != null && closeOperation.HasDetachFailure;
+                    bool uncertainDetach = closeOperation != null && closeOperation.HasUncertainDetachFailure;
+                    bool retryableDetach = detachFailed && !uncertainDetach;
+                    bool terminal = uncertainDetach || (!hasFailedReleases && !retryableDetach);
+                    _closeResult = result;
+                    _closed = terminal;
+                    _closeAttemptRunning = false;
+                    if (!terminal)
+                    {
+                        _closeTask = null;
+                    }
+                }
+
+                closeAttempt.TrySetResult(result);
+            }
+            catch (Exception exception)
+            {
+                lock (_sync)
+                {
+                    _closeAttemptRunning = false;
+                    _closeTask = null;
+                }
+
+                closeAttempt.TrySetException(exception);
+            }
         }
 
         private Task<CompositionResult> ChangeContributionAsync(
@@ -293,7 +666,7 @@ namespace Immersive.Composition
             Func<bool> effectiveTargetGuard;
             lock (_sync)
             {
-                if (_closed)
+                if (_closed || _closing)
                 {
                     return Task.FromResult(Immediate(CompositionResultStatus.Rejected, CompositionIssueCode.ComposerClosed, default,
                         "The composition context is closed."));
@@ -308,13 +681,16 @@ namespace Immersive.Composition
                 if (!_owners.TryGetValue(contribution.OwnerId, out ContributionState owner) ||
                     !ReferenceEquals(owner.Handle, contribution))
                 {
-                    if (closeOwner && _closedOwnerIds.Contains(contribution.OwnerId))
-                    {
-                        return Task.FromResult(Result(CompositionResultStatus.NoChange, default, _revision, false, null, null));
-                    }
-
                     return Task.FromResult(Immediate(CompositionResultStatus.Rejected, CompositionIssueCode.OwnerClosed, default,
                         "The contribution owner is not open in this composition context."));
+                }
+
+                bool ownerWasClosed = owner.IsClosed;
+
+                if (!closeOwner && owner.IsClosed)
+                {
+                    return Task.FromResult(Immediate(CompositionResultStatus.Rejected, CompositionIssueCode.OwnerClosed, default,
+                        "The contribution owner is closed and may only retry cleanup."));
                 }
 
                 if (!closeOwner && owner.IsTargetInvalidated)
@@ -395,8 +771,6 @@ namespace Immersive.Composition
                 if (closeOwner)
                 {
                     owner.IsClosed = true;
-                    _owners.Remove(contribution.OwnerId);
-                    _closedOwnerIds.Add(contribution.OwnerId);
                 }
 
                 Dictionary<ContentKey, Winner> newWinners = ResolveWinners(_owners, out List<CompositionIssue> winnerIssues);
@@ -443,6 +817,23 @@ namespace Immersive.Composition
                     newDefinitions,
                     currentParts);
 
+                if (IsReentrantMutationOnCurrentFlow(contribution.OwnerId, lockKeys, closeOwner))
+                {
+                    if (closeOwner)
+                    {
+                        owner.IsClosed = ownerWasClosed;
+                    }
+                    else
+                    {
+                        RestoreEntries(owner, rollbackEntries, absentEntries);
+                    }
+
+                    return Task.FromResult(Immediate(CompositionResultStatus.Rejected,
+                        CompositionIssueCode.ReentrantMutation,
+                        default,
+                        "A contribution mutation cannot overlap the Composer operation invoking its callback."));
+                }
+
                 if (!closeOwner)
                 {
                     CompositionGraphValidation validation = CompositionGraph.Validate(newDefinitions, winnerIssues);
@@ -473,7 +864,10 @@ namespace Immersive.Composition
                     }
                 }
 
-                if (actionKeys.Count == 0)
+                List<PendingRelease> retryReleases = closeOwner
+                    ? TakeFailedReleasesLocked(null)
+                    : new List<PendingRelease>();
+                if (actionKeys.Count == 0 && retryReleases.Count == 0)
                 {
                     return Task.FromResult(Result(
                         closeOwner ? CompositionResultStatus.NoChange : CompositionResultStatus.NoChange,
@@ -483,6 +877,10 @@ namespace Immersive.Composition
                         null,
                         null));
                 }
+
+                Operation[] operationsToDrainBeforeRelease = _activeOperations.Values.Where(active =>
+                    active.LockKeys.Overlaps(lockKeys) ||
+                    (closeOwner && active.OwnerIds.Contains(contribution.OwnerId))).ToArray();
 
                 cancellations = new List<CancellationTokenSource>();
                 operation = CreateOperation(
@@ -494,7 +892,9 @@ namespace Immersive.Composition
                     false,
                     effectiveTargetGuard,
                     cancellationToken,
-                    cancellations);
+                    cancellations,
+                    retryReleases);
+                operation.OperationsToDrainBeforeRelease.AddRange(operationsToDrainBeforeRelease);
             }
 
             operation.CancellationIssues.AddRange(CancelOperations(cancellations));
@@ -511,11 +911,41 @@ namespace Immersive.Composition
             bool closeContext,
             Func<bool> isTargetCurrent,
             CancellationToken cancellationToken,
-            ICollection<CancellationTokenSource> cancellations)
+            ICollection<CancellationTokenSource> cancellations,
+            IReadOnlyList<PendingRelease> retryReleases = null)
         {
             var operationId = new CompositionOperationId(Guid.NewGuid());
             var guardedTargets = new List<ContributionState>();
             var guardedOwnerIds = new HashSet<CompositionOwnerId>();
+            var referencedOwnerIds = new HashSet<CompositionOwnerId>();
+            if (initiatingOwnerId.IsValid)
+            {
+                referencedOwnerIds.Add(initiatingOwnerId);
+            }
+
+            foreach (ContentKey key in lockKeys)
+            {
+                if (_parts.TryGetValue(key, out PartRecord part) && part.Winner.OwnerId.IsValid)
+                {
+                    referencedOwnerIds.Add(part.Winner.OwnerId);
+                }
+
+                if (targets.TryGetValue(key, out Winner target) && target.OwnerId.IsValid)
+                {
+                    referencedOwnerIds.Add(target.OwnerId);
+                }
+            }
+
+            if (retryReleases != null)
+            {
+                foreach (PendingRelease release in retryReleases)
+                {
+                    if (release.Context.ContributionOwnerId.IsValid)
+                    {
+                        referencedOwnerIds.Add(release.Context.ContributionOwnerId);
+                    }
+                }
+            }
             if (initiatingOwnerId.IsValid)
             {
                 guardedOwnerIds.Add(initiatingOwnerId);
@@ -538,18 +968,19 @@ namespace Immersive.Composition
             foreach (ContentKey key in lockKeys)
             {
                 if (_latestOperationByKey.TryGetValue(key, out CompositionOperationId previousId) &&
-                    _activeOperations.TryGetValue(previousId, out CancellationTokenSource previousCancellation) &&
-                    !cancellations.Contains(previousCancellation))
+                    _activeOperations.TryGetValue(previousId, out Operation previousOperation) &&
+                    !cancellations.Contains(previousOperation.Cancellation))
                 {
-                    cancellations.Add(previousCancellation);
+                    cancellations.Add(previousOperation.Cancellation);
                 }
 
                 _latestOperationByKey[key] = operationId;
+                _keyOperationReferences.TryGetValue(key, out int referenceCount);
+                _keyOperationReferences[key] = referenceCount + 1;
             }
 
             var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _activeOperations[operationId] = source;
-            return new Operation(
+            var operation = new Operation(
                 operationId,
                 initiatingOwnerId,
                 new HashSet<ContentKey>(actionKeys),
@@ -559,7 +990,11 @@ namespace Immersive.Composition
                 closeContext,
                 isTargetCurrent,
                 guardedTargets,
-                source);
+                referencedOwnerIds,
+                source,
+                retryReleases);
+            _activeOperations[operationId] = operation;
+            return operation;
         }
 
         private List<CompositionIssue> InvalidateStaleContributionTargets()
@@ -589,7 +1024,7 @@ namespace Immersive.Composition
             var cancellations = new List<CancellationTokenSource>();
             lock (_sync)
             {
-                if (_closed || observedOwner == null ||
+                if (_closed || _closing || observedOwner == null ||
                     !_owners.TryGetValue(observedOwner.Handle.OwnerId, out ContributionState owner) ||
                     !ReferenceEquals(owner, observedOwner) || owner.IsTargetInvalidated)
                 {
@@ -629,13 +1064,21 @@ namespace Immersive.Composition
                 foreach (ContentKey key in lockKeys)
                 {
                     if (_latestOperationByKey.TryGetValue(key, out CompositionOperationId currentId) &&
-                        _activeOperations.TryGetValue(currentId, out CancellationTokenSource cancellation) &&
-                        !cancellations.Contains(cancellation))
+                        _activeOperations.TryGetValue(currentId, out Operation currentOperation) &&
+                        !cancellations.Contains(currentOperation.Cancellation))
                     {
-                        cancellations.Add(cancellation);
+                        cancellations.Add(currentOperation.Cancellation);
                     }
 
-                    _latestOperationByKey[key] = new CompositionOperationId(Guid.NewGuid());
+                    if (_keyOperationReferences.TryGetValue(key, out int referenceCount) && referenceCount > 0)
+                    {
+                        _latestOperationByKey[key] = new CompositionOperationId(Guid.NewGuid());
+                    }
+                    else
+                    {
+                        _latestOperationByKey.Remove(key);
+                        _keyGates.Remove(key);
+                    }
                 }
             }
 
@@ -644,31 +1087,82 @@ namespace Immersive.Composition
 
         private async Task<CompositionResult> ExecuteOperationAsync(Operation operation)
         {
-            CompositionResult result = await ExecuteOperationCoreAsync(operation);
-            var notificationIssues = new List<CompositionIssue>();
+            ExecutionScope executionScope = EnterExecutionScope(operation);
+            CompositionResult result = null;
             try
             {
-                notificationIssues.AddRange(DrainPendingDeltas());
-            }
-            catch (Exception exception)
-            {
-                notificationIssues.Add(new CompositionIssue(
-                    CompositionIssueCode.NotificationFailed,
-                    default,
-                    exception.Message));
-            }
+                result = await ExecuteOperationCoreAsync(operation);
+                var notificationIssues = new List<CompositionIssue>();
+                try
+                {
+                    notificationIssues.AddRange(DrainPendingDeltas());
+                }
+                catch (Exception exception)
+                {
+                    notificationIssues.Add(new CompositionIssue(
+                        CompositionIssueCode.NotificationFailed,
+                        default,
+                        exception.Message));
+                }
 
-            List<CompositionIssue> releaseIssues = await ReleasePendingAsync(operation);
-            if (notificationIssues.Count > 0 || releaseIssues.Count > 0)
-            {
-                var issues = new List<CompositionIssue>(result.Issues);
-                issues.AddRange(notificationIssues);
-                issues.AddRange(releaseIssues);
-                result = Result(CompositionResultStatus.Degraded, operation.Id, result.Revision,
-                    result.EffectsMayHaveApplied, result.ChangedKeys, issues);
-            }
+                if (operation.OperationsToDrainBeforeRelease.Count > 0)
+                {
+                    await Task.WhenAll(operation.OperationsToDrainBeforeRelease.Select(prior => prior.Completion.Task));
+                }
 
-            return result;
+                List<CompositionIssue> releaseIssues =
+                    await RetryReleaseHandlesAsync(operation.RetryReleases);
+                bool retryFailed = releaseIssues.Any(issue => issue.Code == CompositionIssueCode.ReleaseFailed);
+                PendingRelease outstandingRelease = null;
+                lock (_sync)
+                {
+                    if (_failedReleases.Count > 0)
+                    {
+                        outstandingRelease = _failedReleases[0];
+                    }
+                }
+                bool hasUnresolvedRelease = outstandingRelease != null;
+                bool deferPendingReleases = operation.DeferPendingReleases || retryFailed ||
+                    (hasUnresolvedRelease && operation.PendingReleases.Count > 0);
+                if (deferPendingReleases)
+                {
+                    if (hasUnresolvedRelease && !retryFailed && !operation.DeferPendingReleases &&
+                        operation.PendingReleases.Count > 0)
+                    {
+                        releaseIssues.Add(new CompositionIssue(CompositionIssueCode.ReleaseFailed,
+                            outstandingRelease.Key,
+                            "Current releases were deferred until an earlier Composer-owned release succeeds."));
+                    }
+                    DeferPendingReleases(operation);
+                }
+                else
+                {
+                    releaseIssues.AddRange(await ReleasePendingAsync(operation));
+                }
+                if (notificationIssues.Count > 0 || releaseIssues.Count > 0)
+                {
+                    var issues = new List<CompositionIssue>(result.Issues);
+                    issues.AddRange(notificationIssues);
+                    issues.AddRange(releaseIssues);
+                    result = Result(CompositionResultStatus.Degraded, operation.Id, result.Revision,
+                        result.EffectsMayHaveApplied, result.ChangedKeys, issues);
+                }
+
+                return result;
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _activeOperations.Remove(operation.Id);
+                    ReleaseOperationKeyReferencesLocked(operation);
+                }
+
+                operation.Cancellation.Dispose();
+                ExitExecutionScope(executionScope);
+                operation.Completion.TrySetResult(result ??
+                    Result(CompositionResultStatus.Faulted, operation.Id, Revision, false, null, null));
+            }
         }
 
         private async Task<CompositionResult> ExecuteOperationCoreAsync(Operation operation)
@@ -858,6 +1352,18 @@ namespace Immersive.Composition
                 foreach (ContentKey key in previousOrder)
                 {
                     PartRecord previous = previousParts[key];
+                    if (previous.IsDetachUncertain)
+                    {
+                        operation.HasDetachFailure = true;
+                        operation.HasUncertainDetachFailure = true;
+                        uncertainDetach.Add(key);
+                        issues.Add(new CompositionIssue(
+                            CompositionIssueCode.DetachFailed,
+                            key,
+                            "The previous detach may already have applied and will not be replayed."));
+                        break;
+                    }
+
                     if (!IsOperationTargetsCurrent(operation, out string targetBeforeDetachIssue))
                     {
                         issues.Add(new CompositionIssue(CompositionIssueCode.StaleOperation, key,
@@ -878,9 +1384,11 @@ namespace Immersive.Composition
 
                     if (detachResult == null || !detachResult.Succeeded)
                     {
+                        operation.HasDetachFailure = true;
                         bool mayHaveEffects = detachResult == null || detachResult.EffectsMayHaveApplied;
                         if (mayHaveEffects)
                         {
+                            operation.HasUncertainDetachFailure = true;
                             uncertainDetach.Add(key);
                             effects.Add(key);
                         }
@@ -1113,12 +1621,6 @@ namespace Immersive.Composition
                     acquiredGates[i].Release();
                 }
 
-                lock (_sync)
-                {
-                    _activeOperations.Remove(operation.Id);
-                }
-
-                operation.Cancellation.Dispose();
             }
 
             return result;
@@ -1189,7 +1691,7 @@ namespace Immersive.Composition
                 {
                     if (previousParts.TryGetValue(key, out PartRecord previous))
                     {
-                        _parts[key] = previous.WithUncertain(true);
+                        _parts[key] = previous.WithUncertain(true, true);
                     }
                 }
 
@@ -1252,11 +1754,12 @@ namespace Immersive.Composition
             var issues = new List<CompositionIssue>();
             foreach (KeyValuePair<ContentKey, StagedPart> pair in staged.ToArray())
             {
-                issues.AddRange(await ReleaseOneAsync(
+                var release = new PendingRelease(
                     pair.Key,
                     pair.Value.Winner,
                     pair.Value.Materialization,
-                    pair.Value.Context));
+                    pair.Value.Context);
+                issues.AddRange(await ReleaseAndRetainFailedAsync(release));
             }
 
             staged.Clear();
@@ -1286,17 +1789,50 @@ namespace Immersive.Composition
         private async Task<List<CompositionIssue>> ReleasePendingAsync(Operation operation)
         {
             var issues = new List<CompositionIssue>();
-            foreach (PendingRelease release in operation.PendingReleases.ToArray())
+            PendingRelease[] pendingReleases = operation.PendingReleases.ToArray();
+            for (int index = 0; index < pendingReleases.Length; index++)
             {
-                issues.AddRange(await ReleaseOneAsync(
-                    release.Key,
-                    release.Winner,
-                    release.Materialization,
-                    release.Context));
+                PendingRelease release = pendingReleases[index];
+                List<CompositionIssue> releaseIssues = await ReleaseAndRetainFailedAsync(release);
+                issues.AddRange(releaseIssues);
+                if (!releaseIssues.Any(issue => issue.Code == CompositionIssueCode.ReleaseFailed))
+                {
+                    continue;
+                }
+
+                lock (_sync)
+                {
+                    for (int remainingIndex = index + 1; remainingIndex < pendingReleases.Length; remainingIndex++)
+                    {
+                        PendingRelease deferredRelease = pendingReleases[remainingIndex];
+                        if (!_failedReleases.Contains(deferredRelease))
+                        {
+                            _failedReleases.Add(deferredRelease);
+                        }
+                    }
+                }
+
+                break;
             }
 
             operation.PendingReleases.Clear();
             return issues;
+        }
+
+        private void DeferPendingReleases(Operation operation)
+        {
+            lock (_sync)
+            {
+                foreach (PendingRelease release in operation.PendingReleases)
+                {
+                    if (!_failedReleases.Contains(release))
+                    {
+                        _failedReleases.Add(release);
+                    }
+                }
+            }
+
+            operation.PendingReleases.Clear();
         }
 
         private void ExitApplicationPhase(
@@ -1333,6 +1869,7 @@ namespace Immersive.Composition
         {
             var issues = new List<CompositionIssue>();
             PartReleaseResult release;
+            ExecutionScope executionScope = EnterExecutionScope();
             try
             {
                 release = await winner.Definition.Materializer.ReleaseAsync(
@@ -1344,6 +1881,10 @@ namespace Immersive.Composition
             {
                 issues.Add(new CompositionIssue(CompositionIssueCode.ReleaseFailed, key, exception.Message));
                 return issues;
+            }
+            finally
+            {
+                ExitExecutionScope(executionScope);
             }
 
             if (release == null || release.Outcome == PartReleaseOutcome.Failed)
@@ -1461,6 +2002,102 @@ namespace Immersive.Composition
             }
         }
 
+        private void ReleaseOperationKeyReferencesLocked(Operation operation)
+        {
+            foreach (ContentKey key in operation.LockKeys)
+            {
+                if (!_keyOperationReferences.TryGetValue(key, out int referenceCount) || referenceCount <= 1)
+                {
+                    _keyOperationReferences.Remove(key);
+                    _latestOperationByKey.Remove(key);
+                    _keyGates.Remove(key);
+                }
+                else
+                {
+                    _keyOperationReferences[key] = referenceCount - 1;
+                }
+            }
+        }
+
+        private List<PendingRelease> TakeFailedReleasesLocked(CompositionOwnerId? ownerId)
+        {
+            var releases = new List<PendingRelease>();
+            for (int i = _failedReleases.Count - 1; i >= 0; i--)
+            {
+                PendingRelease release = _failedReleases[i];
+                if (!ownerId.HasValue || release.Context.ContributionOwnerId == ownerId.Value)
+                {
+                    releases.Add(release);
+                    _failedReleases.RemoveAt(i);
+                }
+            }
+
+            releases.Reverse();
+            return releases;
+        }
+
+        private async Task<List<CompositionIssue>> RetryFailedReleasesAsync(CompositionOwnerId? ownerId)
+        {
+            List<PendingRelease> releases;
+            lock (_sync)
+            {
+                releases = TakeFailedReleasesLocked(ownerId);
+            }
+
+            return await RetryReleaseHandlesAsync(releases);
+        }
+
+        private async Task<List<CompositionIssue>> RetryReleaseHandlesAsync(
+            IEnumerable<PendingRelease> releases)
+        {
+            var issues = new List<CompositionIssue>();
+            PendingRelease[] pendingReleases = releases.ToArray();
+            for (int index = 0; index < pendingReleases.Length; index++)
+            {
+                List<CompositionIssue> releaseIssues =
+                    await ReleaseAndRetainFailedAsync(pendingReleases[index]);
+                issues.AddRange(releaseIssues);
+                if (!releaseIssues.Any(issue => issue.Code == CompositionIssueCode.ReleaseFailed))
+                {
+                    continue;
+                }
+
+                lock (_sync)
+                {
+                    for (int remainingIndex = index + 1; remainingIndex < pendingReleases.Length; remainingIndex++)
+                    {
+                        PendingRelease deferredRelease = pendingReleases[remainingIndex];
+                        if (!_failedReleases.Contains(deferredRelease))
+                        {
+                            _failedReleases.Add(deferredRelease);
+                        }
+                    }
+                }
+
+                break;
+            }
+
+            return issues;
+        }
+
+        private async Task<List<CompositionIssue>> ReleaseAndRetainFailedAsync(PendingRelease release)
+        {
+            List<CompositionIssue> issues = await ReleaseOneAsync(
+                release.Key, release.Winner, release.Materialization, release.Context);
+            if (issues.Any(issue => issue.Code == CompositionIssueCode.ReleaseFailed))
+            {
+                lock (_sync)
+                {
+                    if (!_failedReleases.Contains(release))
+                    {
+                        _failedReleases.Add(release);
+                    }
+                }
+            }
+
+            return issues;
+        }
+
         private bool IsOperationCurrent(Operation operation)
         {
             lock (_sync)
@@ -1558,7 +2195,7 @@ namespace Immersive.Composition
 
         private bool IsOperationCurrentLocked(Operation operation)
         {
-            if (_closed && !operation.CloseContext)
+            if ((_closed || _closing) && !operation.CloseContext)
             {
                 return false;
             }
@@ -1762,6 +2399,28 @@ namespace Immersive.Composition
             return issues;
         }
 
+        private sealed class ExecutionScope
+        {
+            private int _isActive = 1;
+
+            public readonly CompositionComposer Composer;
+            public readonly ExecutionScope Parent;
+            public readonly Operation Operation;
+            public bool IsActive => Volatile.Read(ref _isActive) != 0;
+
+            public ExecutionScope(CompositionComposer composer, ExecutionScope parent, Operation operation)
+            {
+                Composer = composer;
+                Parent = parent;
+                Operation = operation;
+            }
+
+            public void Deactivate()
+            {
+                Interlocked.Exchange(ref _isActive, 0);
+            }
+        }
+
         private sealed class ContributionState
         {
             public readonly CompositionContribution Handle;
@@ -1795,15 +2454,22 @@ namespace Immersive.Composition
             public readonly Winner Winner;
             public readonly PartMaterialization Materialization;
             public readonly bool IsUncertain;
+            public readonly bool IsDetachUncertain;
 
-            public PartRecord(Winner winner, PartMaterialization materialization, bool isUncertain)
+            public PartRecord(
+                Winner winner,
+                PartMaterialization materialization,
+                bool isUncertain,
+                bool isDetachUncertain = false)
             {
                 Winner = winner;
                 Materialization = materialization;
                 IsUncertain = isUncertain;
+                IsDetachUncertain = isDetachUncertain;
             }
 
-            public PartRecord WithUncertain(bool uncertain) => new PartRecord(Winner, Materialization, uncertain);
+            public PartRecord WithUncertain(bool uncertain, bool detachUncertain = false) =>
+                new PartRecord(Winner, Materialization, uncertain, IsDetachUncertain || detachUncertain);
         }
 
         private sealed class StagedPart
@@ -1843,6 +2509,8 @@ namespace Immersive.Composition
         private sealed class Operation
         {
             public readonly CompositionOperationId Id;
+            public readonly TaskCompletionSource<CompositionResult> Completion =
+                new TaskCompletionSource<CompositionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             public readonly CompositionOwnerId InitiatingOwnerId;
             public readonly HashSet<ContentKey> ActionKeys;
             public readonly HashSet<ContentKey> LockKeys;
@@ -1851,10 +2519,16 @@ namespace Immersive.Composition
             public readonly bool CloseContext;
             public readonly Func<bool> IsTargetCurrent;
             public readonly List<ContributionState> GuardedTargets;
+            public readonly HashSet<CompositionOwnerId> OwnerIds;
+            public bool HasDetachFailure;
+            public bool HasUncertainDetachFailure;
             public readonly CancellationTokenSource Cancellation;
             public CancellationToken Token => Cancellation.Token;
             public readonly List<CompositionIssue> CancellationIssues = new List<CompositionIssue>();
             public readonly List<PendingRelease> PendingReleases = new List<PendingRelease>();
+            public readonly List<PendingRelease> RetryReleases = new List<PendingRelease>();
+            public readonly List<Operation> OperationsToDrainBeforeRelease = new List<Operation>();
+            public bool DeferPendingReleases;
 
             public Operation(
                 CompositionOperationId id,
@@ -1866,7 +2540,9 @@ namespace Immersive.Composition
                 bool closeContext,
                 Func<bool> isTargetCurrent,
                 List<ContributionState> guardedTargets,
-                CancellationTokenSource cancellation)
+                HashSet<CompositionOwnerId> ownerIds,
+                CancellationTokenSource cancellation,
+                IReadOnlyList<PendingRelease> retryReleases)
             {
                 Id = id;
                 InitiatingOwnerId = initiatingOwnerId;
@@ -1877,7 +2553,12 @@ namespace Immersive.Composition
                 CloseContext = closeContext;
                 IsTargetCurrent = isTargetCurrent;
                 GuardedTargets = guardedTargets;
+                OwnerIds = ownerIds;
                 Cancellation = cancellation;
+                if (retryReleases != null)
+                {
+                    RetryReleases.AddRange(retryReleases);
+                }
             }
         }
     }

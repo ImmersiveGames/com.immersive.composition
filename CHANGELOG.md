@@ -2,6 +2,18 @@
 
 All notable changes to this package are documented here.
 
+## [0.1.0] - 2026-11-28 — Stable Composition kernel
+
+- Promotes Composition-owned public contracts to Stable with a documented PATCH/MINOR/MAJOR compatibility policy. Framework Actor and Object Entry wrappers remain Experimental.
+- Adds a shared context-close barrier: new work is rejected during close, admitted operations drain through asynchronous release, caller cancellation stops only that caller's wait, and concurrent close callers join the same attempt.
+- Retains failed releases for explicit close retries, transfers `Pending` outcomes to the provider, and prevents replay of uncertain detach callbacks. Pre-effect detach failures preserve retryable dependency state. A failed dependent release defers later releases across retry attempts so prerequisites remain available until dependent cleanup succeeds.
+- Allows owner-ID reuse after clean close or provider handoff, keeps IDs reserved while Composer-owned cleanup remains, and makes stale handles inert.
+- Rejects same-flow mutations that overlap an active callback operation, preventing reentrant cleanup deadlocks while leaving unrelated keys available.
+- Reclaims idle per-key gates and operation generations after the last operation task completes.
+- Verification in this workspace: Unity 6000.6.10f1 officially imported/compiled the local package and passed all 46 Composition EditMode tests. Combined local Framework/Composition EditMode passed all 605/605 tests (Composition 46/46; Framework 559/559) with the temporary project set to CurrentSceneOnly.
+- The `v0.1.0` tag workflow signs and verifies the UPM archive, creates the GitHub Release, and publishes to OpenUPM after the tagged commit reaches `main`. The local EditMode runs do not cover the declared Unity 6000.5 minimum or a registry-based consumer install.
+- The separate Framework 1.3.0 candidate declares Composition 0.1.0 as its minimum dependency; Framework-owned wrappers and their release remain separate.
+
 ## [0.1.0-preview.3] - 2026-10-18 — signed GitHub Release published; OpenUPM installability unverified
 
 - Publishes the existing Experimental composition kernel as a signed GitHub Release.

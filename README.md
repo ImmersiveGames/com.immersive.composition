@@ -4,19 +4,23 @@
 kernel. It reconciles owner contributions into materialized parts without
 knowing Unity objects or Immersive Framework lifecycle concepts.
 
-**0.1.0-preview.3** has a signed [GitHub Release](https://github.com/ImmersiveGames/com.immersive.composition/releases/tag/v0.1.0-preview.3).
-Its OpenUPM registry listing and installability were not verified in the latest
-documentation check. Every consumer-facing contract is **Experimental** under
-the Framework API maturity governance: signatures and behavior may change
-before a Stable baseline. The package contains no serialized Unity schema.
+This package declares the Composition-owned kernel contracts **Stable** at
+`0.1.0`. The `v0.1.0` tag uses the repository workflow to sign and verify the
+UPM archive, create the GitHub Release, and publish the package to OpenUPM after
+the tagged commit reaches `main`. This maturity applies only to this package's
+public contracts; Framework Actor and Object Entry wrappers remain
+Experimental and require a separate Framework release. The package contains
+no serialized Unity schema.
 
 ## Installation
 
-For a released Framework installed from OpenUPM, install Framework from the
-`com.immersive` scope and let Unity resolve Composition transitively from the
-Framework package dependency. Do not add a second Composition source in this
-registry-based setup. Confirm that the required Framework and Composition
-versions are visible in OpenUPM before choosing this route.
+For local development against this checkout, add the package by local path in
+Unity Package Manager. For a registry installation, configure OpenUPM with the
+`com.immersive` scope and install `com.immersive.composition@0.1.0` after the
+`v0.1.0` release workflow succeeds. The Framework package's minimum
+Composition dependency is `0.1.0`; Unity can resolve a later
+SemVer-compatible Composition release. Update Package Manager resolution to
+refresh the project's lock file.
 
 For Framework development from Git, Unity does not resolve a custom package's
 SemVer dependency to another Git package. Declare Composition as a direct
@@ -25,13 +29,12 @@ dependencies). A Git URL without a ref selects the repository's default
 branch, while `Packages/packages-lock.json` records the resolved commit; Unity
 does not follow later branch commits until Package Manager updates the package.
 
-When consuming Framework from Git, Composition must also be declared directly
-in the project manifest to satisfy Unity's Git dependency resolution. This
-does not create a parallel Actor runtime: use Framework Actor surfaces for
-Framework Actors. Direct use of the Composition API is intended for independent
-packages or tools integrating the generic kernel. The package is Experimental;
-see the Framework's IF-ADR-050 documentation for Actor lifecycle and
-integration contracts.
+When consuming Framework from Git, Composition may also need to be declared
+directly in the project manifest to satisfy Unity's Git dependency resolution.
+This does not create a parallel Actor runtime: use Framework Actor surfaces
+for Framework Actors. Direct use of the Composition API is intended for
+independent packages or tools integrating the generic kernel. Framework Actor
+lifecycle and integration contracts remain under Framework's IF-ADR-050.
 
 ## Core flow
 
@@ -70,7 +73,7 @@ remains available for cleanup after the external target is no longer current.
 - Unity-facing materializers and Framework integration belong at consumer boundaries and are not included in this kernel.
 
 See [Composition Boundary](Documentation~/Composition-Boundary.md) for behavior,
-ownership, maturity, and validation limits.
+ownership, compatibility, and validation limits.
 
 ## License
 
